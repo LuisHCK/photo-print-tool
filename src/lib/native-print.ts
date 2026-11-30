@@ -50,6 +50,8 @@ export interface NativePrintOptions {
   pageHtml: string
   pageWidthMm: number
   pageHeightMm: number
+  /** Number of print pages serialized in pageHtml, stacked vertically. */
+  pageCount: number
   printerId: string
   copies: number
   colorMode: 'color' | 'grayscale'
@@ -124,9 +126,15 @@ export const nativePrint = {
   },
 }
 
-export async function serializePrintPages(): Promise<string> {
+export interface SerializedPrintPages {
+  /** Outer HTML of every print page, in order, without the section wrapper. */
+  pageHtml: string
+  pageCount: number
+}
+
+export async function serializePrintPages(): Promise<SerializedPrintPages> {
   const section = document.querySelector('.print-pages')
-  if (!section) return ''
+  if (!section) return { pageHtml: '', pageCount: 0 }
 
   const clone = section.cloneNode(true) as HTMLElement
   const imgs = clone.querySelectorAll<HTMLImageElement>('img[src^="blob:"]')
@@ -143,9 +151,11 @@ export async function serializePrintPages(): Promise<string> {
     } catch { /* keep original src */ }
   }))
 
-  return Array.from(clone.children)
-    .map((el) => (el as HTMLElement).outerHTML)
-    .join('\n')
+  const pages = Array.from(clone.children) as HTMLElement[]
+  return {
+    pageHtml: pages.map((el) => el.outerHTML).join('\n'),
+    pageCount: pages.length
+  }
 }
 
 export interface PrintSubmission {
@@ -164,8 +174,8 @@ export interface PrintSubmission {
 export async function submitNativePrint(
   settings: PrintSubmission
 ): Promise<{ ok: true } | { ok: false; message: string }> {
-  const pageHtml = await serializePrintPages()
-  if (!pageHtml) return { ok: false, message: 'No print pages found' }
+  const { pageHtml, pageCount } = await serializePrintPages()
+  if (!pageHtml || pageCount === 0) return { ok: false, message: 'No print pages found' }
 
   const selectedPaper = settings.paperSizes.find(
     (s) => s.id === settings.paperSizeId
@@ -183,6 +193,7 @@ export async function submitNativePrint(
     pageHtml,
     pageWidthMm: selectedPaper?.widthMm ?? 150,
     pageHeightMm: selectedPaper?.heightMm ?? 100,
+    pageCount,
     printerId: settings.printerId,
     copies: settings.copies,
     colorMode: settings.colorMode,

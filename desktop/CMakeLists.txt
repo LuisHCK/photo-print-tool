@@ -81,7 +81,8 @@ endif()
 if(APPLE)
   find_library(COCOA_LIBRARY Cocoa)
   find_library(WEBKIT_LIBRARY WebKit)
-  target_link_libraries(photo-print PRIVATE ${COCOA_LIBRARY} ${WEBKIT_LIBRARY} "-lcups")
+  find_library(PDFKIT_LIBRARY PDFKit)
+  target_link_libraries(photo-print PRIVATE ${COCOA_LIBRARY} ${WEBKIT_LIBRARY} ${PDFKIT_LIBRARY} "-lcups")
 
   set_target_properties(photo-print PROPERTIES
     MACOSX_BUNDLE_BUNDLE_NAME "Photo Print Tool"

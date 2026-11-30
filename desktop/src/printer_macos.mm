@@ -7,6 +7,7 @@
 #include <cups/ppd.h>
 #include <cups/pwg.h>
 
+#import <PDFKit/PDFKit.h>
 #import <WebKit/WebKit.h>
 
 #include <algorithm>
@@ -55,6 +56,9 @@ namespace {
 
 constexpr int kCupsTimeoutMs = 5000;
 constexpr double kHmmToInchesFactor = 2540.0;
+// CSS defines 1in = 96px, but WKWebView draws PDF output with 1 CSS px = 1 PDF
+// point (1/72in). Without compensation everything renders 96/72 = 4/3 larger.
+constexpr double kCssPxToPdfPtScale = 72.0 / 96.0;
 
 // --- RAII wrappers for CUPS resources ---
 
@@ -435,6 +439,7 @@ std::string MacPrinter::print(const std::string& jsonOptions) {
   std::string pageHtml = opts["pageHtml"];
   double widthMm = opts["pageWidthMm"];
   double heightMm = opts["pageHeightMm"];
+  int pageCount = std::max(1, opts.value("pageCount", 1));
   std::string printerId = opts["printerId"];
   int copies = opts.value("copies", 1);
   std::string colorMode = opts.value("colorMode", "color");
@@ -449,8 +454,8 @@ std::string MacPrinter::print(const std::string& jsonOptions) {
         printerId.c_str(), copies, colorMode.c_str(), qualityDpi,
         qualityResolution.c_str(), qualityModeOption.c_str(),
         qualityModeId.c_str(), mediaType.c_str(), paperSizeId.c_str());
-  NSLog(@"[MacPrinter::print] pageWidthMm=%.1f pageHeightMm=%.1f pageHtml_len=%zu",
-        widthMm, heightMm, pageHtml.size());
+  NSLog(@"[MacPrinter::print] pageWidthMm=%.1f pageHeightMm=%.1f pages=%d pageHtml_len=%zu",
+        widthMm, heightMm, pageCount, pageHtml.size());
 
   CGFloat pageWidthPt = widthMm * 72.0 / 25.4;
   CGFloat pageHeightPt = heightMm * 72.0 / 25.4;
@@ -461,18 +466,32 @@ std::string MacPrinter::print(const std::string& jsonOptions) {
   WKWebView *wkView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, pageWidthPt, pageHeightPt)
                                           configuration:wkConfig];
   wkView.navigationDelegate = renderer;
+  // The print pages are laid out in mm (i.e. CSS px at 96dpi). Apply a 72/96
+  // page zoom so the PDF, whose point grid is 72dpi, keeps the true physical
+  // size instead of printing photos 4/3 too large.
+  wkView.pageZoom = kCssPxToPdfPtScale;
 
   NSLog(@"[MacPrinter::print] loading HTML into offscreen WKWebView...");
   NSLog(@"[MacPrinter::print] HTML preview (first 200 chars): %.*s",
         (int)std::min<size_t>(pageHtml.size(), 200), pageHtml.c_str());
   NSString *nsHtml = [NSString stringWithUTF8String:pageHtml.c_str()];
-  [wkView loadHTMLString:nsHtml baseURL:[NSURL URLWithString:@"about:blank"]];
+  // The serialized pages are a fragment; wrap them in a document that resets
+  // the default body margin so the page content starts at (0,0).
+  NSString *documentHtml = [NSString stringWithFormat:
+      @"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+       "<style>html,body{margin:0;padding:0;background:#fff}"
+       ".print-page{position:relative}</style>"
+       "</head><body>%@</body></html>",
+      nsHtml];
+  [wkView loadHTMLString:documentHtml baseURL:[NSURL URLWithString:@"about:blank"]];
 
-  // Pump the run loop until the page finishes loading (with 10 second timeout)
-  const int kNavTimeout = 100; // 100 * 0.1s = 10s
-  for (int i = 0; i < kNavTimeout && !renderer.navigationDone; i++) {
+  // Pump the run loop until the page finishes loading (with 10 second timeout).
+  // runMode:beforeDate: returns early whenever events are pending, so use a
+  // wall-clock deadline rather than counting iterations.
+  NSDate *navDeadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
+  while (!renderer.navigationDone && [navDeadline timeIntervalSinceNow] > 0) {
     [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+                             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
   }
   if (!renderer.navigationDone) {
     NSLog(@"[MacPrinter::print] ERROR: WKWebView navigation timed out after 10s");
@@ -480,25 +499,65 @@ std::string MacPrinter::print(const std::string& jsonOptions) {
   }
   NSLog(@"[MacPrinter::print] WKWebView navigation done");
 
-  // Generate PDF from the rendered page
-  __block NSData *pdfData = nil;
-  __block BOOL pdfDone = NO;
+  // Generate one PDF per print page. The serialized pages are stacked
+  // vertically in the document, so page N is a page-height rect further down.
+  // createPDF renders content outside the visible viewport, so the web view
+  // can stay sized to a single page.
+  NSMutableArray<NSData *> *pagePdfs = [NSMutableArray arrayWithCapacity:(NSUInteger)pageCount];
 
-  WKPDFConfiguration *pdfConfig = [[WKPDFConfiguration alloc] init];
-  pdfConfig.rect = CGRectMake(0, 0, pageWidthPt, pageHeightPt);
-  NSLog(@"[MacPrinter::print] requesting PDF from WKWebView...");
-  [wkView createPDFWithConfiguration:pdfConfig
-                   completionHandler:^(NSData *data, NSError *error) {
-    (void)error;
-    pdfData = data;
-    pdfDone = YES;
-  }];
+  for (int pageIndex = 0; pageIndex < pageCount; ++pageIndex) {
+    __block NSData *pageData = nil;
+    __block NSError *pageError = nil;
+    __block BOOL pageDone = NO;
 
-  while (!pdfDone) {
-    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    WKPDFConfiguration *pdfConfig = [[WKPDFConfiguration alloc] init];
+    pdfConfig.rect = CGRectMake(0, pageHeightPt * pageIndex, pageWidthPt, pageHeightPt);
+    NSLog(@"[MacPrinter::print] requesting PDF for page %d/%d...",
+          pageIndex + 1, pageCount);
+    [wkView createPDFWithConfiguration:pdfConfig
+                     completionHandler:^(NSData *data, NSError *error) {
+      pageData = data;
+      pageError = error;
+      pageDone = YES;
+    }];
+
+    NSDate *pdfDeadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
+    while (!pageDone && [pdfDeadline timeIntervalSinceNow] > 0) {
+      [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                               beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    }
+    if (!pageDone || !pageData) {
+      NSLog(@"[MacPrinter::print] ERROR: PDF generation failed for page %d: %@",
+            pageIndex + 1, pageError);
+      return json{{"jobId", ""}, {"status", "failed"}, {"error", "PDF generation failed"}}.dump();
+    }
+    [pagePdfs addObject:pageData];
   }
-  NSLog(@"[MacPrinter::print] PDF generated, size=%lu bytes", (unsigned long)pdfData.length);
+
+  NSData *pdfData = nil;
+  if (pageCount == 1) {
+    pdfData = pagePdfs.firstObject;
+  } else {
+    // CUPS takes a single document, so combine the per-page PDFs into one
+    // multi-page PDF. Keep the source documents alive until the merged data
+    // has been produced.
+    NSMutableArray<PDFDocument *> *pageDocuments =
+        [NSMutableArray arrayWithCapacity:(NSUInteger)pageCount];
+    PDFDocument *combined = [[PDFDocument alloc] init];
+    for (NSUInteger i = 0; i < pagePdfs.count; ++i) {
+      PDFDocument *pageDocument = [[PDFDocument alloc] initWithData:pagePdfs[i]];
+      if (pageDocument.pageCount < 1) {
+        NSLog(@"[MacPrinter::print] ERROR: could not read generated PDF for page %lu",
+              (unsigned long)(i + 1));
+        return json{{"jobId", ""}, {"status", "failed"}, {"error", "PDF merge failed"}}.dump();
+      }
+      [pageDocuments addObject:pageDocument];
+      [combined insertPage:[pageDocument pageAtIndex:0] atIndex:combined.pageCount];
+    }
+    pdfData = [combined dataRepresentation];
+  }
+  NSLog(@"[MacPrinter::print] PDF generated, size=%lu bytes, pages=%d",
+        (unsigned long)pdfData.length, pageCount);
 
   if (!pdfData) {
     NSLog(@"[MacPrinter::print] ERROR: PDF generation returned no data");

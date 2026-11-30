@@ -2,9 +2,11 @@
 #include "printer_macos.h"
 
 #import <Cocoa/Cocoa.h>
+#import <PDFKit/PDFKit.h>
 #import <WebKit/WebKit.h>
 #import <cups/cups.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <nlohmann/json.hpp>
@@ -34,6 +36,9 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
 @property (nonatomic, retain) WKWebView *webView;
 @property (nonatomic, copy) NSString *printId;
 @property (nonatomic, assign) webview::webview *webviewRef;
+@property (nonatomic, retain) NSMutableArray<NSData *> *pagePdfs;
+@property (nonatomic, assign) int pageCount;
+@property (nonatomic, assign) int currentPage;
 
 - (instancetype)initWithWebview:(webview::webview *)w
                         printId:(const std::string &)id;
@@ -41,6 +46,7 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
 - (void)startWithHTML:(const std::string &)html
               widthMm:(double)widthMm
              heightMm:(double)heightMm
+            pageCount:(int)pageCount
             printerId:(const std::string &)printerId
                copies:(int)copies
             colorMode:(const std::string &)colorMode
@@ -51,6 +57,11 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
           paperSizeId:(const std::string &)paperSizeId
             mediaType:(const std::string &)mediaType;
 
+@end
+
+@interface PrintHandler ()
+- (void)renderNextPage:(WKWebView *)webView;
+- (NSData *)combinedPagePDFs;
 @end
 
 @implementation PrintHandler
@@ -68,12 +79,14 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
 - (void)dealloc {
   [_printId release];
   [_webView release];
+  [_pagePdfs release];
   [super dealloc];
 }
 
 - (void)startWithHTML:(const std::string &)html
               widthMm:(double)widthMm
              heightMm:(double)heightMm
+            pageCount:(int)pageCount
             printerId:(const std::string &)printerId
                copies:(int)copies
             colorMode:(const std::string &)colorMode
@@ -85,12 +98,16 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
             mediaType:(const std::string &)mediaType {
   CGFloat pageWidthPt = widthMm * 72.0 / 25.4;
   CGFloat pageHeightPt = heightMm * 72.0 / 25.4;
+  self.pageCount = std::max(1, pageCount);
 
   WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
   self.webView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, pageWidthPt, pageHeightPt)
                                     configuration:config];
   [config release];
   self.webView.navigationDelegate = self;
+  // CSS lays out at 96dpi, but WKWebView draws PDF output at 72 points per inch.
+  // Zooming by 72/96 keeps the mm-based pages at their true physical size.
+  self.webView.pageZoom = 72.0 / 96.0;
 
   // Keep the handler alive via associated object until the operation finishes.
   objc_setAssociatedObject(self.webView, kHandlerKey, self,
@@ -139,7 +156,16 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
   NSLog(@"[PrintHandler] loading HTML (len=%zu) into offscreen WKWebView…",
         html.size());
   NSString *nsHtml = [[NSString alloc] initWithUTF8String:html.c_str()];
-  [self.webView loadHTMLString:nsHtml baseURL:[NSURL URLWithString:@"about:blank"]];
+  // The serialized pages are a fragment; wrap them so the default body margin
+  // does not shift content off the page origin, and mirror the Tailwind
+  // `relative` class the page divs rely on for absolute slot positioning.
+  NSString *documentHtml = [NSString stringWithFormat:
+      @"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+       "<style>html,body{margin:0;padding:0;background:#fff}"
+       ".print-page{position:relative}</style>"
+       "</head><body>%@</body></html>",
+      nsHtml];
+  [self.webView loadHTMLString:documentHtml baseURL:[NSURL URLWithString:@"about:blank"]];
   [nsHtml release];
 }
 
@@ -171,32 +197,82 @@ static const void *kMediaTypeKey  = &kMediaTypeKey;
 // -----------------------------------------------------------------------
 
 - (void)generatePDFFromWebView:(WKWebView *)webView {
+  self.currentPage = 0;
+  self.pagePdfs = [NSMutableArray arrayWithCapacity:(NSUInteger)self.pageCount];
+  [self renderNextPage:webView];
+}
+
+- (void)renderNextPage:(WKWebView *)webView {
+  if (self.currentPage >= self.pageCount) {
+    NSData *pdfData = [self combinedPagePDFs];
+    if (!pdfData) {
+      [self failWithError:@"PDF merge failed"];
+      return;
+    }
+    NSLog(@"[PrintHandler] PDF ready (%lu bytes, %d page(s))",
+          (unsigned long)pdfData.length, self.pageCount);
+    [self sendToPrinter:pdfData webView:webView];
+    return;
+  }
+
   CGFloat w = webView.frame.size.width;
   CGFloat h = webView.frame.size.height;
+  int pageNumber = self.currentPage + 1;
 
+  // The serialized pages are stacked vertically, so each page is a
+  // page-height rect further down. createPDF renders content outside the
+  // visible viewport, so the web view can stay sized to a single page.
   WKPDFConfiguration *pdfConfig = [[WKPDFConfiguration alloc] init];
-  pdfConfig.rect = CGRectMake(0, 0, w, h);
+  pdfConfig.rect = CGRectMake(0, h * self.currentPage, w, h);
 
   __block PrintHandler *blockSelf = self;
   [webView createPDFWithConfiguration:pdfConfig
                     completionHandler:^(NSData *data, NSError *error) {
     if (error) {
-      NSLog(@"[PrintHandler] PDF generation error: %@", error);
+      NSLog(@"[PrintHandler] PDF generation error on page %d: %@", pageNumber, error);
       [blockSelf failWithError:[NSString stringWithFormat:
                                  @"PDF generation failed: %@",
                                  error.localizedDescription]];
       return;
     }
     if (!data || data.length == 0) {
-      NSLog(@"[PrintHandler] PDF data is empty");
+      NSLog(@"[PrintHandler] PDF data is empty on page %d", pageNumber);
       [blockSelf failWithError:@"PDF generation returned no data"];
       return;
     }
-    NSLog(@"[PrintHandler] PDF generated (%lu bytes)", (unsigned long)data.length);
-    [blockSelf sendToPrinter:data webView:webView];
+    [blockSelf.pagePdfs addObject:data];
+    blockSelf.currentPage += 1;
+    [blockSelf renderNextPage:webView];
   }];
 
   [pdfConfig release];
+}
+
+- (NSData *)combinedPagePDFs {
+  if (self.pagePdfs.count == 0) return nil;
+  if (self.pagePdfs.count == 1) return [self.pagePdfs objectAtIndex:0];
+
+  // CUPS takes a single document, so combine the per-page PDFs into one
+  // multi-page PDF. pageDocuments retains the source PDFs until the merged
+  // data has been produced.
+  NSMutableArray<PDFDocument *> *pageDocuments =
+      [NSMutableArray arrayWithCapacity:self.pagePdfs.count];
+  PDFDocument *combined = [[PDFDocument alloc] init];
+  for (NSData *pageData in self.pagePdfs) {
+    PDFDocument *pageDocument = [[PDFDocument alloc] initWithData:pageData];
+    if (!pageDocument || pageDocument.pageCount < 1) {
+      NSLog(@"[PrintHandler] could not read a generated page PDF");
+      [pageDocument release];
+      [combined release];
+      return nil;
+    }
+    [pageDocuments addObject:pageDocument];
+    [combined insertPage:[pageDocument pageAtIndex:0] atIndex:combined.pageCount];
+    [pageDocument release];
+  }
+  NSData *pdfData = [combined dataRepresentation];
+  [combined release];
+  return pdfData;
 }
 
 - (void)sendToPrinter:(NSData *)pdfData webView:(WKWebView *)webView {
@@ -339,6 +415,7 @@ Bridge::Bridge(webview::webview& w, std::unique_ptr<Printer> printer)
     std::string pageHtml = opts["pageHtml"];
     double widthMm = opts["pageWidthMm"];
     double heightMm = opts["pageHeightMm"];
+    int pageCount = std::max(1, opts.value("pageCount", 1));
     std::string printerId = opts["printerId"];
     int copies = opts.value("copies", 1);
     std::string colorMode = opts.value("colorMode", "color");
@@ -349,8 +426,8 @@ Bridge::Bridge(webview::webview& w, std::unique_ptr<Printer> printer)
     std::string paperSizeId = opts.value("paperSizeId", "");
     std::string mediaType = opts.value("mediaType", "");
 
-    NSLog(@"[Bridge] print: printer=%s copies=%d color=%s quality=%d resolution=%s mode=%s:%s",
-          printerId.c_str(), copies, colorMode.c_str(), qualityDpi,
+    NSLog(@"[Bridge] print: printer=%s copies=%d pages=%d color=%s quality=%d resolution=%s mode=%s:%s",
+          printerId.c_str(), copies, pageCount, colorMode.c_str(), qualityDpi,
           qualityResolution.c_str(), qualityModeOption.c_str(),
           qualityModeId.c_str());
 
@@ -359,6 +436,7 @@ Bridge::Bridge(webview::webview& w, std::unique_ptr<Printer> printer)
     [handler startWithHTML:pageHtml
                    widthMm:widthMm
                   heightMm:heightMm
+                 pageCount:pageCount
                  printerId:printerId
                     copies:copies
                  colorMode:colorMode
