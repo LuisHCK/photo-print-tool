@@ -37,4 +37,9 @@ std::unique_ptr<Printer> create_printer() {
   return std::make_unique<LinuxPrinter>();
 }
 
+PrintSubmissionResult submit_pdf(const JobSettings& /*settings*/,
+                                 const std::string& /*pdfData*/) {
+  return PrintSubmissionResult{0, "Linux native printing not yet implemented"};
+}
+
 } // namespace photo_print

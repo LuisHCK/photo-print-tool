@@ -58,7 +58,7 @@ else()
 endif()
 
 if(APPLE)
-  set(PLATFORM_SOURCES src/printer_macos.mm)
+  set(PLATFORM_SOURCES src/printer_macos.mm src/pdf_renderer_macos.mm)
 elseif(WIN32)
   set(PLATFORM_SOURCES src/printer_win.cpp)
 elseif(UNIX)

@@ -55,11 +55,13 @@ photo-print/
 ├── desktop/                     # NEW — all native code
 │   ├── CMakeLists.txt           # Build configuration
 │   ├── src/
-│   │   ├── main.cpp             # Entry point, window creation
-│   │   ├── bridge.cpp           # webview.bind() registrations
+│   │   ├── main.mm              # Entry point, window creation
+│   │   ├── bridge.mm            # webview.bind() registrations + JS glue
 │   │   ├── bridge.h
+│   │   ├── pdf_renderer.h       # Platform-neutral PDF renderer interface
+│   │   ├── pdf_renderer_macos.mm# macOS HTML→PDF (WKWebView + PDFKit)
 │   │   ├── printer.h            # Cross-platform Printer interface
-│   │   ├── printer_macos.mm     # macOS implementation
+│   │   ├── printer_macos.mm     # macOS discovery + CUPS submission
 │   │   ├── printer_win.cpp      # Windows implementation
 │   │   └── printer_linux.cpp    # Linux implementation
 
@@ -222,12 +224,31 @@ void cancelPrintJob(const string& jobId);
 
 ## Platform-specific printer implementation
 
+### PDF rendering boundary
+
+All PDF creation lives behind `photo_print::PdfRenderer` (`src/pdf_renderer.h`):
+
+- `renderAsync(document, callback)` turns a `PrintDocument` (stacked page
+  HTML, physical page size, page count) into a single multi-page PDF.
+- `renderSync(document)` is the blocking variant for synchronous callers.
+- `create_pdf_renderer()` is implemented per platform. The macOS
+  implementation (`src/pdf_renderer_macos.mm`) owns the offscreen `WKWebView`,
+  96dpi→72dpi scaling, per-page capture, and the PDFKit page merge.
+
+`bridge.mm` only coordinates the flow: parse JS options → `PdfRenderer` →
+submit the PDF. `printer_macos.mm` owns printer discovery, CUPS job options,
+and `submit_pdf`.
+
+Porting native printing to a new OS means implementing `PdfRenderer` and the
+platform printer backend. No webview or PDF toolkit code belongs in the
+bridge.
+
 ### macOS (`printer_macos.mm`)
 
 | API | Implementation |
 |-----|---------------|
 | `getPrinters` | `[NSPrinter printerNames]` → query name, default via `NSPrintInfo.sharedPrinter`, paper sizes via `printer.paperSizeList`, resolutions via `NSPrintDPI` device key |
-| `print` | Render HTML to `NSImage` via `WKWebView` → `NSBitmapImageRep`, create `NSPrintOperation` with configured `NSPrintInfo`, send to printer |
+| `print` | `PdfRenderer` (WKWebView + PDFKit) → `submit_pdf` (CUPS `cupsPrintFile`) |
 | Cancellation | `[NSPrintOperation.currentOperation cancel]` |
 
 ### Windows (`printer_win.cpp`)
@@ -235,7 +256,7 @@ void cancelPrintJob(const string& jobId);
 | API | Implementation |
 |-----|---------------|
 | `getPrinters` | `EnumPrinters(PRINTER_ENUM_LOCAL \| PRINTER_ENUM_CONNECTIONS, ...)` → `PRINTER_INFO_2`, paper via `DeviceCapabilities(DC_PAPERNAMES/SIZES)`, DPI via `DeviceCapabilities(DC_ENUMRESOLUTIONS)` |
-| `print` | Render HTML to bitmap via `WebView2. CapturePreview`, send via `OpenPrinter` → `StartDocPrinter` → `WritePrinter` (raw bitmap) or use GDI `PrintDlg` → `StartDoc` → `BitBlt` for EMF |
+| `print` | `PdfRenderer` (WebView2 `PrintToPdfStream`) → `submit_pdf` |
 | Cancellation | `SetJob(jobId, 0, JOB_CONTROL_CANCEL)` |
 
 ### Linux (`printer_linux.cpp`)
@@ -243,23 +264,31 @@ void cancelPrintJob(const string& jobId);
 | API | Implementation |
 |-----|---------------|
 | `getPrinters` | `cupsGetDests()` → iterate, PPD file → parse PageSize and Resolution options |
-| `print` | Render HTML to PNG via offscreen WebKitGTK `WebKitWebView`, submit to CUPS via `cupsCreateJob` + `cupsStartDocument` + `cupsWriteRequestData` + `cupsFinishDocument` |
+| `print` | `PdfRenderer` (WebKitGTK print operation) → `submit_pdf` |
 | Cancellation | `cupsCancelJob2(CUPS_HTTP_DEFAULT, printerUri, jobId)` |
 
 ### HTML rendering for print output
 
-All three platforms need to render the provided HTML to a pixel buffer at the target DPI:
+Each platform implements `PdfRenderer` (see “PDF rendering boundary” above).
+The renderer is responsible for the whole HTML→PDF step:
 
-1. Create an offscreen webview (or reuse the app's webview temporarily)
-2. Set its HTML content to the provided `pageHtml` string
-3. Wait for layout + fonts to load
-4. Capture the rendered page at the target DPI dimensions
-5. Convert to printer-compatible format (bitmap/PNG/PDF)
-6. Send to the printer via platform API
+1. Create an offscreen webview for the target page size.
+2. Load `pageHtml` inside the standard print-page wrapper (margin reset).
+3. Wait for layout and fonts to finish loading.
+4. Capture each stacked page at its physical size and let the engine emit PDF
+   (so vector text and image quality are preserved).
+5. Combine the per-page PDFs into one multi-page document.
+6. Hand the PDF bytes to the platform `submit_pdf` implementation.
 
-This is the trickiest part — each platform has different capture APIs. macOS can use `WKWebView takeSnapshot`, Windows `WebView2 CapturePreview`, Linux `WebKitWebView` can render to a Cairo surface.
+Platform notes:
 
-An alternative is to have the JS side render to a `<canvas>` and pass the raw pixel data, but this loses the font/vector quality advantage of native rendering.
+- **macOS**: `WKWebView.createPDF` with a 72/96 page zoom (CSS 96dpi → PDF
+  72dpi points) and a PDFKit merge.
+- **Windows**: WebView2 `PrintToPdfStream` with one page rect per page.
+- **Linux**: WebKitGTK `WebKitPrintOperation` configured to print to PDF.
+
+Callers (`bridge.mm`, `Printer::print`) never touch the webview or PDF toolkit
+directly; they only pass a `PrintDocument` and receive PDF bytes.
 
 ---
 

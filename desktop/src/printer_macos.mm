@@ -1,5 +1,6 @@
 #include "printer.h"
 #include "printer_macos.h"
+#include "pdf_renderer.h"
 
 #include <nlohmann/json.hpp>
 
@@ -7,16 +8,18 @@
 #include <cups/ppd.h>
 #include <cups/pwg.h>
 
-#import <PDFKit/PDFKit.h>
-#import <WebKit/WebKit.h>
+#import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <string>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -28,26 +31,6 @@ using json = nlohmann::json;
 // the warning suppression scoped to this file.
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-// Offscreen WKWebView helper — must be at file scope (outside C++ namespace)
-@interface PrintRenderer : NSObject <WKNavigationDelegate>
-@property (nonatomic) BOOL navigationDone;
-@end
-
-@implementation PrintRenderer
-- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-  NSLog(@"[PrintRenderer] didFinishNavigation");
-  self.navigationDone = YES;
-}
-- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-  NSLog(@"[PrintRenderer] didFailNavigation: %@", error);
-  self.navigationDone = YES;
-}
-- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-  NSLog(@"[PrintRenderer] didFailProvisionalNavigation: %@", error);
-  self.navigationDone = YES;
-}
-@end
-
 namespace photo_print {
 
 namespace {
@@ -56,9 +39,6 @@ namespace {
 
 constexpr int kCupsTimeoutMs = 5000;
 constexpr double kHmmToInchesFactor = 2540.0;
-// CSS defines 1in = 96px, but WKWebView draws PDF output with 1 CSS px = 1 PDF
-// point (1/72in). Without compensation everything renders 96/72 = 4/3 larger.
-constexpr double kCssPxToPdfPtScale = 72.0 / 96.0;
 
 // --- RAII wrappers for CUPS resources ---
 
@@ -346,6 +326,64 @@ std::vector<std::pair<std::string, std::string>> build_job_options(
   return opts;
 }
 
+PrintSubmissionResult submit_pdf(const JobSettings& settings,
+                                 const std::string& pdfData) {
+  PrintSubmissionResult result;
+
+  if (settings.printerId.empty()) {
+    result.error = "No printer selected";
+    return result;
+  }
+  if (pdfData.empty()) {
+    result.error = "PDF data is empty";
+    return result;
+  }
+
+  NSData *data = [NSData dataWithBytes:pdfData.data() length:pdfData.size()];
+  NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+      [NSString stringWithFormat:@"%@.pdf", [[NSUUID UUID] UUIDString]]];
+  if (![data writeToFile:tmpPath atomically:YES]) {
+    result.error = "Failed to write temporary PDF";
+    return result;
+  }
+
+  const char *filePath = [tmpPath fileSystemRepresentation];
+  if (access(filePath, R_OK) != 0) {
+    result.error = std::string("Temp file not accessible: ") + strerror(errno);
+    [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+    return result;
+  }
+  // The CUPS daemon may run as a different user (e.g. _lp).
+  chmod(filePath, 0644);
+
+  std::vector<cups_option_t> cupsOpts;
+  for (const auto& kv : build_job_options(settings)) {
+    cups_option_t option;
+    option.name = strdup(kv.first.c_str());
+    option.value = strdup(kv.second.c_str());
+    cupsOpts.push_back(option);
+  }
+
+  NSLog(@"[submit_pdf] cupsPrintFile(printer=%s, options=%zu)",
+        settings.printerId.c_str(), cupsOpts.size());
+  int jobId = cupsPrintFile(settings.printerId.c_str(), filePath, "Photo Print",
+                            (int)cupsOpts.size(), cupsOpts.data());
+  const char *cupsError = cupsLastErrorString();
+
+  [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+  for (auto& option : cupsOpts) {
+    free(option.name);
+    free(option.value);
+  }
+
+  if (jobId > 0) {
+    result.jobId = jobId;
+  } else {
+    result.error = cupsError ? cupsError : "Print failed";
+  }
+  return result;
+}
+
 // --- MacPrinter ---
 
 class MacPrinter : public Printer {
@@ -432,199 +470,47 @@ std::string MacPrinter::getPrinters() {
 }
 
 std::string MacPrinter::print(const std::string& jsonOptions) {
-  NSLog(@"[MacPrinter::print] entered, jsonOptions length=%zu", jsonOptions.size());
-
   auto opts = json::parse(jsonOptions);
 
-  std::string pageHtml = opts["pageHtml"];
-  double widthMm = opts["pageWidthMm"];
-  double heightMm = opts["pageHeightMm"];
-  int pageCount = std::max(1, opts.value("pageCount", 1));
-  std::string printerId = opts["printerId"];
-  int copies = opts.value("copies", 1);
-  std::string colorMode = opts.value("colorMode", "color");
-  int qualityDpi = opts.value("qualityDpi", 300);
-  std::string qualityResolution = opts.value("qualityResolution", "");
-  std::string qualityModeOption = opts.value("qualityModeOption", "");
-  std::string qualityModeId = opts.value("qualityModeId", "");
-  std::string paperSizeId = opts.value("paperSizeId", "");
-  std::string mediaType = opts.value("mediaType", "");
-
-  NSLog(@"[MacPrinter::print] printerId=%s copies=%d colorMode=%s qualityDpi=%d resolution=%s qualityMode=%s:%s mediaType=%s paperSize=%s",
-        printerId.c_str(), copies, colorMode.c_str(), qualityDpi,
-        qualityResolution.c_str(), qualityModeOption.c_str(),
-        qualityModeId.c_str(), mediaType.c_str(), paperSizeId.c_str());
-  NSLog(@"[MacPrinter::print] pageWidthMm=%.1f pageHeightMm=%.1f pages=%d pageHtml_len=%zu",
-        widthMm, heightMm, pageCount, pageHtml.size());
-
-  CGFloat pageWidthPt = widthMm * 72.0 / 25.4;
-  CGFloat pageHeightPt = heightMm * 72.0 / 25.4;
-
-  // Offscreen WKWebView — creates a dedicated web process for rendering
-  WKWebViewConfiguration *wkConfig = [[WKWebViewConfiguration alloc] init];
-  PrintRenderer *renderer = [[PrintRenderer alloc] init];
-  WKWebView *wkView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, pageWidthPt, pageHeightPt)
-                                          configuration:wkConfig];
-  wkView.navigationDelegate = renderer;
-  // The print pages are laid out in mm (i.e. CSS px at 96dpi). Apply a 72/96
-  // page zoom so the PDF, whose point grid is 72dpi, keeps the true physical
-  // size instead of printing photos 4/3 too large.
-  wkView.pageZoom = kCssPxToPdfPtScale;
-
-  NSLog(@"[MacPrinter::print] loading HTML into offscreen WKWebView...");
-  NSLog(@"[MacPrinter::print] HTML preview (first 200 chars): %.*s",
-        (int)std::min<size_t>(pageHtml.size(), 200), pageHtml.c_str());
-  NSString *nsHtml = [NSString stringWithUTF8String:pageHtml.c_str()];
-  // The serialized pages are a fragment; wrap them in a document that resets
-  // the default body margin so the page content starts at (0,0).
-  NSString *documentHtml = [NSString stringWithFormat:
-      @"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-       "<style>html,body{margin:0;padding:0;background:#fff}"
-       ".print-page{position:relative}</style>"
-       "</head><body>%@</body></html>",
-      nsHtml];
-  [wkView loadHTMLString:documentHtml baseURL:[NSURL URLWithString:@"about:blank"]];
-
-  // Pump the run loop until the page finishes loading (with 10 second timeout).
-  // runMode:beforeDate: returns early whenever events are pending, so use a
-  // wall-clock deadline rather than counting iterations.
-  NSDate *navDeadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
-  while (!renderer.navigationDone && [navDeadline timeIntervalSinceNow] > 0) {
-    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-  }
-  if (!renderer.navigationDone) {
-    NSLog(@"[MacPrinter::print] ERROR: WKWebView navigation timed out after 10s");
-    return json{{"jobId", ""}, {"status", "failed"}, {"error", "WKWebView navigation timed out"}}.dump();
-  }
-  NSLog(@"[MacPrinter::print] WKWebView navigation done");
-
-  // Generate one PDF per print page. The serialized pages are stacked
-  // vertically in the document, so page N is a page-height rect further down.
-  // createPDF renders content outside the visible viewport, so the web view
-  // can stay sized to a single page.
-  NSMutableArray<NSData *> *pagePdfs = [NSMutableArray arrayWithCapacity:(NSUInteger)pageCount];
-
-  for (int pageIndex = 0; pageIndex < pageCount; ++pageIndex) {
-    __block NSData *pageData = nil;
-    __block NSError *pageError = nil;
-    __block BOOL pageDone = NO;
-
-    WKPDFConfiguration *pdfConfig = [[WKPDFConfiguration alloc] init];
-    pdfConfig.rect = CGRectMake(0, pageHeightPt * pageIndex, pageWidthPt, pageHeightPt);
-    NSLog(@"[MacPrinter::print] requesting PDF for page %d/%d...",
-          pageIndex + 1, pageCount);
-    [wkView createPDFWithConfiguration:pdfConfig
-                     completionHandler:^(NSData *data, NSError *error) {
-      pageData = data;
-      pageError = error;
-      pageDone = YES;
-    }];
-
-    NSDate *pdfDeadline = [NSDate dateWithTimeIntervalSinceNow:30.0];
-    while (!pageDone && [pdfDeadline timeIntervalSinceNow] > 0) {
-      [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                               beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-    }
-    if (!pageDone || !pageData) {
-      NSLog(@"[MacPrinter::print] ERROR: PDF generation failed for page %d: %@",
-            pageIndex + 1, pageError);
-      return json{{"jobId", ""}, {"status", "failed"}, {"error", "PDF generation failed"}}.dump();
-    }
-    [pagePdfs addObject:pageData];
-  }
-
-  NSData *pdfData = nil;
-  if (pageCount == 1) {
-    pdfData = pagePdfs.firstObject;
-  } else {
-    // CUPS takes a single document, so combine the per-page PDFs into one
-    // multi-page PDF. Keep the source documents alive until the merged data
-    // has been produced.
-    NSMutableArray<PDFDocument *> *pageDocuments =
-        [NSMutableArray arrayWithCapacity:(NSUInteger)pageCount];
-    PDFDocument *combined = [[PDFDocument alloc] init];
-    for (NSUInteger i = 0; i < pagePdfs.count; ++i) {
-      PDFDocument *pageDocument = [[PDFDocument alloc] initWithData:pagePdfs[i]];
-      if (pageDocument.pageCount < 1) {
-        NSLog(@"[MacPrinter::print] ERROR: could not read generated PDF for page %lu",
-              (unsigned long)(i + 1));
-        return json{{"jobId", ""}, {"status", "failed"}, {"error", "PDF merge failed"}}.dump();
-      }
-      [pageDocuments addObject:pageDocument];
-      [combined insertPage:[pageDocument pageAtIndex:0] atIndex:combined.pageCount];
-    }
-    pdfData = [combined dataRepresentation];
-  }
-  NSLog(@"[MacPrinter::print] PDF generated, size=%lu bytes, pages=%d",
-        (unsigned long)pdfData.length, pageCount);
-
-  if (!pdfData) {
-    NSLog(@"[MacPrinter::print] ERROR: PDF generation returned no data");
-    return json{{"jobId", ""}, {"status", "failed"}, {"error", "PDF generation returned no data"}}.dump();
-  }
-
-  // Write PDF to a temporary file for CUPS
-  NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                         [NSString stringWithFormat:@"%@.pdf", [[NSUUID UUID] UUIDString]]];
-  BOOL wrote = [pdfData writeToFile:tmpPath atomically:YES];
-  if (!wrote) {
-    NSLog(@"[MacPrinter::print] ERROR: failed to write temp PDF to %@", tmpPath);
-    return json{{"jobId", ""}, {"status", "failed"}, {"error", "Failed to write temporary PDF"}}.dump();
-  }
-  NSLog(@"[MacPrinter::print] temp PDF written to %s", [tmpPath UTF8String]);
-
   JobSettings settings;
-  settings.printerId = printerId;
-  settings.colorMode = colorMode;
-  settings.qualityDpi = qualityDpi;
-  settings.qualityResolution = qualityResolution;
-  settings.qualityModeOption = qualityModeOption;
-  settings.qualityModeId = qualityModeId;
-  settings.paperSizeId = paperSizeId;
-  settings.mediaType = mediaType;
-  settings.copies = copies;
+  settings.printerId = opts["printerId"];
+  settings.colorMode = opts.value("colorMode", "color");
+  settings.qualityDpi = opts.value("qualityDpi", 300);
+  settings.qualityResolution = opts.value("qualityResolution", "");
+  settings.qualityModeOption = opts.value("qualityModeOption", "");
+  settings.qualityModeId = opts.value("qualityModeId", "");
+  settings.paperSizeId = opts.value("paperSizeId", "");
+  settings.mediaType = opts.value("mediaType", "");
+  settings.copies = opts.value("copies", 1);
 
-  std::vector<cups_option_t> cupsOpts;
-  for (const auto& kv : build_job_options(settings)) {
-    cups_option_t o;
-    o.name = strdup(kv.first.c_str());
-    o.value = strdup(kv.second.c_str());
-    cupsOpts.push_back(o);
+  PrintDocument document;
+  document.pageHtml = opts["pageHtml"];
+  document.pageWidthMm = opts["pageWidthMm"];
+  document.pageHeightMm = opts["pageHeightMm"];
+  document.pageCount = std::max(1, opts.value("pageCount", 1));
+
+  NSLog(@"[MacPrinter::print] printer=%s copies=%d pages=%d pageWidthMm=%.1f pageHeightMm=%.1f",
+        settings.printerId.c_str(), settings.copies, document.pageCount,
+        document.pageWidthMm, document.pageHeightMm);
+
+  auto renderer = create_pdf_renderer();
+  PdfResult pdf = renderer->renderSync(document);
+  if (!pdf.ok) {
+    NSLog(@"[MacPrinter::print] PDF rendering failed: %s", pdf.error.c_str());
+    return json{{"jobId", ""}, {"status", "failed"}, {"error", pdf.error}}.dump();
   }
 
-  const char *printer = printerId.c_str();
-
-  for (const auto& o : cupsOpts) {
-    NSLog(@"[MacPrinter::print] option %s=%s", o.name, o.value);
-  }
-
-  const char *filePath = [tmpPath fileSystemRepresentation];
-
-  NSLog(@"[MacPrinter::print] calling cupsPrintFile(printer=%s, opts_count=%zu)...",
-        printer, cupsOpts.size());
-  int jobId = cupsPrintFile(printer, filePath, "Photo Print",
-                             (int)cupsOpts.size(), cupsOpts.data());
-  NSLog(@"[MacPrinter::print] cupsPrintFile returned jobId=%d", jobId);
-
-  // Clean up
-  [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-  for (auto& o : cupsOpts) {
-    free(o.name);
-    free(o.value);
-  }
-
+  PrintSubmissionResult submission = submit_pdf(settings, pdf.data);
   json result;
-  if (jobId > 0) {
-    result["jobId"] = std::to_string(jobId);
+  if (submission.jobId > 0) {
+    result["jobId"] = std::to_string(submission.jobId);
     result["status"] = "queued";
-    NSLog(@"[MacPrinter::print] success, job queued with id %d", jobId);
+    NSLog(@"[MacPrinter::print] job queued with id %d", submission.jobId);
   } else {
     result["jobId"] = "";
     result["status"] = "failed";
-    const char* cupsErr = cupsLastErrorString();
-    result["error"] = cupsErr;
-    NSLog(@"[MacPrinter::print] ERROR: cupsPrintFile failed: %s", cupsErr);
+    result["error"] = submission.error;
+    NSLog(@"[MacPrinter::print] submit failed: %s", submission.error.c_str());
   }
   return result.dump();
 }

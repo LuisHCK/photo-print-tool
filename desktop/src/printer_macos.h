@@ -1,22 +1,12 @@
 #pragma once
 
+#include "printer.h"
+
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace photo_print {
-
-struct JobSettings {
-  std::string printerId;
-  std::string colorMode = "color";  // "color" | "grayscale"
-  int qualityDpi = 300;
-  std::string qualityResolution;    // PPD Resolution choice, e.g. "720x720dpi"
-  std::string qualityModeOption;    // PPD quality option keyword, e.g. "EPIJ_Qual"
-  std::string qualityModeId;        // PPD quality choice, e.g. "307"
-  std::string paperSizeId;          // PWG media name
-  std::string mediaType;            // PPD MediaType choice
-  int copies = 1;
-};
 
 /// Translate the UI settings into the CUPS job options for the destination,
 /// validated against its PPD and including the vendor companion options
