@@ -61,7 +61,7 @@ The app also ships as a self-contained desktop binary for macOS that replaces th
 Build from source (requires CMake, a C++17 compiler, and the CUPS SDK):
 
 ```bash
-bun run build:desktop      # → desktop/build/photo-print.app (universal: arm64 + x86_64)
+bun run build:desktop      # → desktop/build/Photo Print Tool.app (universal: arm64 + x86_64)
 bun run package:desktop    # → desktop/build/PhotoPrintTool.dmg
 ```
 

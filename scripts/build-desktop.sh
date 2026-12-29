@@ -11,7 +11,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/desktop/build"
-APP="$BUILD_DIR/photo-print.app"
+APP="$BUILD_DIR/Photo Print Tool.app"
 ARCHS="arm64;x86_64"
 DEPLOYMENT_TARGET="13.0"
 APP_VERSION="${PHOTO_PRINT_VERSION:-1.0.0}"
@@ -65,6 +65,11 @@ if [ ! -d "$APP" ]; then
   exit 1
 fi
 
+# Remove bundles left behind by older builds (target was named photo-print).
+if [ -d "$BUILD_DIR/photo-print.app" ]; then
+  rm -rf "$BUILD_DIR/photo-print.app"
+fi
+
 # ---------------------------------------------------------------------------
 # 3. Bundle the web assets
 # ---------------------------------------------------------------------------
@@ -78,7 +83,7 @@ rsync -a --delete "$ROOT_DIR/dist/" "$APP/Contents/Resources/dist/"
 echo "==> Generating AppIcon.icns..."
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
-SRC_ICON="$ROOT_DIR/public/web-app-manifest-512x512.png"
+SRC_ICON="$ROOT_DIR/desktop/AppIcon-1024.png"
 sips -z 16 16     "$SRC_ICON" --out "$ICONSET/icon_16x16.png"      >/dev/null
 sips -z 32 32     "$SRC_ICON" --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
 sips -z 32 32     "$SRC_ICON" --out "$ICONSET/icon_32x32.png"      >/dev/null
@@ -102,7 +107,7 @@ codesign --force --deep --sign - "$APP"
 # 6. Verify
 # ---------------------------------------------------------------------------
 echo "==> Verifying architectures..."
-lipo -info "$APP/Contents/MacOS/photo-print"
+lipo -info "$APP/Contents/MacOS/Photo Print Tool"
 codesign --verify --verbose=2 "$APP"
 echo "==> Built: $APP"
 

@@ -85,6 +85,7 @@ if(APPLE)
   target_link_libraries(photo-print PRIVATE ${COCOA_LIBRARY} ${WEBKIT_LIBRARY} ${PDFKIT_LIBRARY} "-lcups")
 
   set_target_properties(photo-print PROPERTIES
+    OUTPUT_NAME "Photo Print Tool"
     MACOSX_BUNDLE_BUNDLE_NAME "Photo Print Tool"
     MACOSX_BUNDLE_GUI_IDENTIFIER "dev.luisjcenteno.photoprint"
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
