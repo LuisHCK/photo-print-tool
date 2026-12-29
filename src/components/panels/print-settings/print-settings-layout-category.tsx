@@ -41,6 +41,13 @@ export function PrintSettingsLayoutCategory() {
     const [presetName, setPresetName] = useState('')
     const [presetToDelete, setPresetToDelete] = useState<string | null>(null)
 
+    const selectedCustomPreset = state.selectedCustomPresetId
+        ? state.customPresets.find((preset) => preset.id === state.selectedCustomPresetId)
+        : null
+    const selectedPrintSizeValue = selectedCustomPreset
+        ? presetValueFromId(selectedCustomPreset.id)
+        : state.printSizeId
+
     function handlePrintSizeChange(nextValue: string) {
         if (isCustomPresetValue(nextValue)) {
             actions.loadCustomPreset(presetIdFromValue(nextValue))
@@ -65,7 +72,7 @@ export function PrintSettingsLayoutCategory() {
                         {showManage ? t('settings.done') || 'Done' : t('settings.manage') || 'Manage'}
                     </Button>
                 </div>
-                <Select value={state.printSizeId} onValueChange={handlePrintSizeChange}>
+                <Select value={selectedPrintSizeValue} onValueChange={handlePrintSizeChange}>
                     <SelectTrigger className="w-full">
                         <SelectValue />
                     </SelectTrigger>

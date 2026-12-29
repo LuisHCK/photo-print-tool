@@ -240,6 +240,7 @@ export interface PrintJobState {
     layoutPresets: LayoutPreset[]
     customPresets: CustomPreset[]
     printSizeId: PrintSizeId
+    selectedCustomPresetId: string | null
     isUploading: boolean
     openSections: Record<SettingsSectionId, boolean>
 }
@@ -319,6 +320,7 @@ export function usePrintJob(): {
     )
 
     const [printSizeId, setPrintSizeId] = useState<PrintSizeId>(DEFAULT_PRINT_SIZE_ID)
+    const [selectedCustomPresetId, setSelectedCustomPresetId] = useState<string | null>(null)
     const [isUploading, setIsUploading] = useState(false)
     const [openSections, setOpenSectionsState] = useState<Record<SettingsSectionId, boolean>>(() =>
         loadOpenSections()
@@ -506,6 +508,7 @@ export function usePrintJob(): {
         if (firstPhoto) {
             const guessed = guessPrintSizeFromPhoto(firstPhoto.widthPx, firstPhoto.heightPx)
             setPrintSizeId(guessed.id)
+            setSelectedCustomPresetId(null)
 
             const selectedPaper = paperPresets.find((p) => p.id === paperId) ?? paperPresets[0]
             const pageSize = getPageSizeMm(selectedPaper, orientation)
@@ -872,6 +875,7 @@ export function usePrintJob(): {
 
         trackEvent('load_preset', { name: preset.name })
         applySettingsSnapshot(preset.settings)
+        setSelectedCustomPresetId(presetId)
     }
 
     function deleteCustomPreset(presetId: string) {
@@ -881,11 +885,15 @@ export function usePrintJob(): {
             saveCustomPresetsToStorage(next)
             return next
         })
+        if (selectedCustomPresetId === presetId) {
+            setSelectedCustomPresetId(null)
+        }
         trackEvent('delete_preset', { name: target?.name ?? 'unknown' })
     }
 
     function handlePrintSizeChange(nextId: PrintSizeId) {
         setPrintSizeId(nextId)
+        setSelectedCustomPresetId(null)
 
         trackEvent('change_print_size', { id: nextId })
 
@@ -1012,6 +1020,7 @@ export function usePrintJob(): {
         layoutPresets,
         customPresets,
         printSizeId,
+        selectedCustomPresetId,
         isUploading,
         openSections
     }
